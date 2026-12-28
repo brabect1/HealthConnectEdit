@@ -70,13 +70,18 @@ class StagedWeight(
     get() = !isDeleted && (currentKg != original.weight.inKilograms || currentTime != original.time)
 }
 
+enum class RecordCategoryTab(val title: String) {
+    FITNESS("Fitness & Wellness"),
+    MEDICAL("Medical Records")
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val healthConnectClient = HealthConnectClient.getOrCreate(this)
         setContent {
             MaterialTheme {
-                WeightRecordsScreen(
+                HealthConnectEditApp(
                     client = healthConnectClient,
                     appPackageName = packageName
                 )
@@ -87,9 +92,101 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun WeightRecordsScreen(
+fun HealthConnectEditApp(
     client: HealthConnectClient,
     appPackageName: String
+) {
+    var selectedTab by remember { mutableStateOf(RecordCategoryTab.FITNESS) }
+
+    // Triggers incremented when top bar actions are tapped, allowing the active tab to react
+    var refreshTrigger by remember { mutableIntStateOf(0) }
+    var seedTrigger by remember { mutableIntStateOf(0) }
+
+    Scaffold(
+        topBar = {
+            Column {
+                CenterAlignedTopAppBar(
+                    title = { Text("HealthConnectEdit", fontWeight = FontWeight.Bold) },
+                    actions = {
+                        IconButton(onClick = { refreshTrigger++ }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Reload from HC")
+                        }
+                        IconButton(onClick = { seedTrigger++ }) {
+                            Icon(Icons.Default.Add, contentDescription = "Seed Sample")
+                        }
+                    }
+                )
+                PrimaryTabRow(selectedTabIndex = selectedTab.ordinal) {
+                    RecordCategoryTab.entries.forEach { tab ->
+                        Tab(
+                            selected = selectedTab == tab,
+                            onClick = { selectedTab = tab },
+                            text = { Text(tab.title) }
+                        )
+                    }
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (selectedTab) {
+                RecordCategoryTab.FITNESS -> {
+                    WeightRecordsScreen(
+                        client = client,
+                        appPackageName = appPackageName,
+                        refreshTrigger = refreshTrigger,
+                        seedTrigger = seedTrigger
+                    )
+                }
+                RecordCategoryTab.MEDICAL -> {
+                    MedicalRecordsScreen(
+                        refreshTrigger = refreshTrigger,
+                        seedTrigger = seedTrigger
+                    )
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
+fun MedicalRecordsScreen(
+    refreshTrigger: Int,
+    seedTrigger: Int
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp)
+    ) {
+        Text(
+            text = "Medical Records (PHR) — Ready for implementation",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(vertical = 12.dp)
+        )
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("No medical records loaded yet.")
+        }
+    }
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun WeightRecordsScreen(
+    client: HealthConnectClient,
+    appPackageName: String,
+    refreshTrigger: Int,
+    seedTrigger: Int
 ) {
     val scope = rememberCoroutineScope()
 
@@ -154,42 +251,32 @@ fun WeightRecordsScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(refreshTrigger) {
         checkPermissionsAndLoad()
+    }
+
+    // Runs whenever the top bar '+' button is clicked (ignoring initial 0 value)
+    LaunchedEffect(seedTrigger) {
+        if (seedTrigger > 0) {
+            try {
+                val now = Instant.now()
+                val sample = WeightRecord(
+                    time = now,
+                    zoneOffset = ZoneId.systemDefault().rules.getOffset(now),
+                    weight = Mass.kilograms(75.0),
+                    metadata = Metadata.manualEntry()
+                )
+                client.insertRecords(listOf(sample))
+                loadRecords()
+            } catch (e: Exception) {
+                statusText = "Insert error: ${e.message}"
+            }
+        }
     }
 
     val pendingCount = stagedRecords.count { it.isModified || it.isDeleted }
 
     Scaffold(
-        topBar = {
-            CenterAlignedTopAppBar(
-                title = { Text("HealthConnectEdit", fontWeight = FontWeight.Bold) },
-                actions = {
-                    IconButton(onClick = { checkPermissionsAndLoad() }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Reload from HC")
-                    }
-                    IconButton(onClick = {
-                        scope.launch {
-                            try {
-                                val now = Instant.now()
-                                val sample = WeightRecord(
-                                    time = now,
-                                    zoneOffset = ZoneId.systemDefault().rules.getOffset(now),
-                                    weight = Mass.kilograms(75.0),
-                                    metadata = Metadata.manualEntry()
-                                )
-                                client.insertRecords(listOf(sample))
-                                loadRecords()
-                            } catch (e: Exception) {
-                                statusText = "Insert error: ${e.message}"
-                            }
-                        }
-                    }) {
-                        Icon(Icons.Default.Add, contentDescription = "Seed Sample")
-                    }
-                }
-            )
-        },
         floatingActionButton = {
             if (pendingCount > 0) {
                 ExtendedFloatingActionButton(
