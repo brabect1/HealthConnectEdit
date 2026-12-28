@@ -24,7 +24,7 @@ Code generated and maintained with AI assistance.
 
     <application
         android:label="HealthConnectEdit"
-        android:theme="@style/Theme.AppCompat.Light.DarkActionBar">
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
         <activity
             android:name=".MainActivity"
