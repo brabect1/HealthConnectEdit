@@ -30,11 +30,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Undo
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Done
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -194,7 +194,7 @@ fun WeightRecordsScreen(
             if (pendingCount > 0) {
                 ExtendedFloatingActionButton(
                     onClick = { showConfirmSyncDialog = true },
-                    icon = { Icon(Icons.Default.CloudUpload, contentDescription = null) },
+                    icon = { Icon(Icons.Default.Done, contentDescription = null) },
                     text = { Text("Update Health Connect ($pendingCount)") }
                 )
             }
@@ -358,17 +358,22 @@ private fun WeightRecordCard(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = onEdit,
-                    enabled = !item.isDeleted /*TODO: see if using ownership disables editting of non-owned cards*/
+                    enabled = !item.isDeleted && isOwnedByApp
                 ) {
                     Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Edit")
                 }
                 OutlinedButton(
-                    onClick = { item.isDeleted = !item.isDeleted } /*TODO: see if `True` works*/
+                    // using `item.isDeleted` as a button's state variable that controls
+                    // the button's text (when deleted, the button takes on "undo" function
+                    // so the next click would "undelete" the item and make the button take
+                    // on "delete" action again)
+                    onClick = { item.isDeleted = !item.isDeleted },
+                    enabled = isOwnedByApp
                 ) {
                     Icon(
-                        if (item.isDeleted) Icons.Default.Undo else Icons.Default.Delete,
+                        if (item.isDeleted) Icons.AutoMirrored.Filled.ArrowBack else Icons.Default.Delete,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp)
                     )
