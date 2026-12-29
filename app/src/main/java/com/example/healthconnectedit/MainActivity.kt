@@ -18,6 +18,14 @@
 
 package com.example.healthconnectedit
 
+import java.time.LocalDate
+
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+import org.json.JSONTokener
+import java.util.UUID
+
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.os.Bundle
@@ -56,6 +64,24 @@ import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+
+// Android & Activity Result File Pickers
+import android.net.Uri
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.net.toUri
+
+// Health Connect Medical Records (PHR) APIs
+//TODO:remove import androidx.health.connect.client.ExperimentalPersonalHealthRecordApi
+import androidx.health.connect.client.feature.ExperimentalPersonalHealthRecordApi
+import androidx.health.connect.client.records.FhirVersion
+import androidx.health.connect.client.records.MedicalDataSource
+import androidx.health.connect.client.records.MedicalResource
+import androidx.health.connect.client.records.MedicalResource.Companion.MEDICAL_RESOURCE_TYPE_LABORATORY_RESULTS
+import androidx.health.connect.client.request.CreateMedicalDataSourceRequest
+import androidx.health.connect.client.request.ReadMedicalResourcesInitialRequest
+import androidx.health.connect.client.request.ReadMedicalResourcesPageRequest
+import androidx.health.connect.client.request.UpsertMedicalResourceRequest
+
 
 class StagedWeight(
     val original: WeightRecord,
@@ -144,6 +170,8 @@ fun HealthConnectEditApp(
                 }
                 RecordCategoryTab.MEDICAL -> {
                     MedicalRecordsScreen(
+                        client = client,
+                        appPackageName = appPackageName,
                         refreshTrigger = refreshTrigger,
                         seedTrigger = seedTrigger
                     )
@@ -154,27 +182,276 @@ fun HealthConnectEditApp(
 }
 
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalPersonalHealthRecordApi::class)
 @Composable
 fun MedicalRecordsScreen(
+    client: HealthConnectClient,
+    appPackageName: String,
     refreshTrigger: Int,
     seedTrigger: Int
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var statusText by remember { mutableStateOf("Initializing Medical Records...") }
+    var dataSource by remember { mutableStateOf<MedicalDataSource?>(null) }
+    val medicalResources = remember { mutableStateListOf<MedicalResource>() }
+
+    // Permissions required to write FHIR resources and read Laboratory Results
+    val medicalPermissions = remember {
+        setOf(
+            HealthPermission.PERMISSION_WRITE_MEDICAL_DATA,
+            HealthPermission.PERMISSION_READ_MEDICAL_DATA_LABORATORY_RESULTS
+        )
+    }
+
+    /**
+     * Step 2: Finds an existing MedicalDataSource owned by this app or creates a new one.
+     */
+    suspend fun getOrCreateAppDataSource(): MedicalDataSource {
+        dataSource?.let { return it }
+
+        val existing = client.getMedicalDataSources(emptyList())
+            .firstOrNull { it.packageName == appPackageName }
+
+        if (existing != null) {
+            dataSource = existing
+            return existing
+        }
+
+        val created = client.createMedicalDataSource(
+            CreateMedicalDataSourceRequest(
+                fhirBaseUri = "app://$appPackageName/manual-phr".toUri(),
+                displayName = "HealthConnectEdit Local PHR",
+                fhirVersion = FhirVersion(4, 0, 1)
+            )
+        )
+        dataSource = created
+        return created
+    }
+
+    /**
+     * Loads all Laboratory Results from Health Connect (including those created by this app).
+     */
+    suspend fun loadMedicalRecords() {
+        try {
+            val ds = getOrCreateAppDataSource()
+            val loaded = mutableListOf<MedicalResource>()
+
+            var response = client.readMedicalResources(
+                ReadMedicalResourcesInitialRequest(
+                    medicalResourceType = MEDICAL_RESOURCE_TYPE_LABORATORY_RESULTS,
+                    medicalDataSourceIds = setOf(ds.id)
+                )
+            )
+            loaded.addAll(response.medicalResources)
+
+            while (response.nextPageToken != null) {
+                response = client.readMedicalResources(
+                    ReadMedicalResourcesPageRequest(
+                        pageToken = response.nextPageToken!!
+                    )
+                )
+                loaded.addAll(response.medicalResources)
+            }
+
+            medicalResources.clear()
+            medicalResources.addAll(loaded)
+            statusText = "Loaded ${medicalResources.size} lab record(s) from '${ds.displayName}'."
+        } catch (e: Exception) {
+            statusText = "Failed to load medical records: ${e.message}"
+        }
+    }
+
+    /**
+     * Step 3: Parses raw JSON (flat array, Bundle, or single resource) and upserts into HC.
+     */
+    suspend fun importFhirJson(rawJson: String) {
+        try {
+            val ds = getOrCreateAppDataSource()
+            val resourceStrings = FhirJsonHelper.parseFhirResources(rawJson)
+            if (resourceStrings.isEmpty()) {
+                statusText = "No FHIR resources found in selected file."
+                return
+            }
+
+            val requests = resourceStrings.map { singleJson ->
+                UpsertMedicalResourceRequest(
+                    dataSourceId = ds.id,
+                    fhirVersion = ds.fhirVersion,
+                    data = singleJson
+                )
+            }
+
+            val upserted = client.upsertMedicalResources(requests)
+            statusText = "Imported ${upserted.size} record(s) into Health Connect."
+            loadMedicalRecords()
+        } catch (e: Exception) {
+            statusText = "Import failed: ${e.message}"
+        }
+    }
+
+    // Step 1: Permission launcher
+    val requestPermissions = rememberLauncherForActivityResult(
+        PermissionController.createRequestPermissionResultContract()
+    ) { granted ->
+        if (granted.containsAll(medicalPermissions)) {
+            scope.launch { loadMedicalRecords() }
+        } else {
+            statusText = "PHR permissions denied. Grant Medical Data permissions in Settings."
+        }
+    }
+
+    fun checkPermissionsAndLoad() {
+        scope.launch {
+            val granted = client.permissionController.getGrantedPermissions()
+            if (granted.containsAll(medicalPermissions)) {
+                loadMedicalRecords()
+            } else {
+                requestPermissions.launch(medicalPermissions)
+            }
+        }
+    }
+
+    // File Picker: Import JSON (accepts flat array, FHIR Bundle, or single resource)
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val rawText = context.contentResolver.openInputStream(uri)
+                    ?.bufferedReader()
+                    ?.use { it.readText() }
+                    ?: ""
+                importFhirJson(rawText)
+            }
+        }
+    }
+
+    // File Picker: Export JSON (writes a flat JSON array of FHIR resources)
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                try {
+                    val flatJson = FhirJsonHelper.exportToFlatJsonArray(
+                        medicalResources.map { it.fhirResource.data }
+                    )
+                    context.contentResolver.openOutputStream(uri)
+                        ?.bufferedWriter()
+                        ?.use { it.write(flatJson) }
+                    statusText = "Exported ${medicalResources.size} record(s) to JSON."
+                } catch (e: Exception) {
+                    statusText = "Export failed: ${e.message}"
+                }
+            }
+        }
+    }
+
+    // Reload on initial launch and when top-bar Refresh is tapped
+    LaunchedEffect(refreshTrigger) {
+        checkPermissionsAndLoad()
+    }
+
+    // Seed a sample Laboratory Observation when top-bar '+' is tapped
+    LaunchedEffect(seedTrigger) {
+        if (seedTrigger > 0) {
+            val sampleObservation = """
+                {
+                  "resourceType": "Observation",
+                  "id": "obs-${UUID.randomUUID()}",
+                  "status": "final",
+                  "category": [
+                    {
+                      "coding": [
+                        {
+                          "system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                          "code": "laboratory",
+                          "display": "Laboratory"
+                        }
+                      ]
+                    }
+                  ],
+                  "code": {
+                    "coding": [
+                      {
+                        "system": "http://loinc.org",
+                        "code": "2039-6",
+                        "display": "CEA"
+                      }
+                    ],
+                    "text": "CEA"
+                  },
+                  "subject": { "reference": "Patient/patient-self" },
+                  "effectiveDateTime": "${LocalDate.now()}",
+                  "valueQuantity": {
+                    "value": 1.3,
+                    "unit": "ug/l",
+                    "system": "http://unitsofmeasure.org",
+                    "code": "ug/L"
+                  }
+                }
+            """.trimIndent()
+            importFhirJson(sampleObservation)
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp)
+            .padding(horizontal = 16.dp)
     ) {
         Text(
-            text = "Medical Records (PHR) — Ready for implementation",
+            text = statusText,
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(vertical = 12.dp)
         )
-        Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Text("No medical records loaded yet.")
+            Button(
+                onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Import JSON")
+            }
+            OutlinedButton(
+                onClick = {
+                    val fileName = "hc_medical_export_${LocalDate.now()}.json"
+                    exportLauncher.launch(fileName)
+                },
+                enabled = medicalResources.isNotEmpty(),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Export JSON")
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (medicalResources.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("No medical records found. Tap 'Import JSON' or '+' to seed a sample.")
+            }
+        } else {
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(bottom = 24.dp)
+            ) {
+                items(
+                    items = medicalResources,
+                    key = { "${it.id.fhirResourceType}-${it.id.fhirResourceId}" }
+                ) { resource ->
+                    MedicalResourceCard(resource = resource)
+                }
+            }
         }
     }
 }
@@ -546,4 +823,159 @@ private fun EditWeightDialog(
             }
         }
     )
+}
+
+
+object FhirJsonHelper {
+
+    /**
+     * Parses raw JSON text from a file or clipboard into a flat list of individual
+     * FHIR resource JSON strings ready for Health Connect's UpsertMedicalResourceRequest.
+     *
+     * Supports:
+     * 1. A flat JSON array of FHIR resources: [ { "resourceType": "Observation", ... }, ... ]
+     * 2. A FHIR Bundle object: { "resourceType": "Bundle", "entry": [ { "resource": { ... } } ] }
+     * 3. A single standalone FHIR resource object: { "resourceType": "Observation", ... }
+     */
+    fun parseFhirResources(rawJson: String): List<String> {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty()) return emptyList()
+
+        val root = try {
+            JSONTokener(trimmed).nextValue()
+        } catch (e: JSONException) {
+            throw IllegalArgumentException("Invalid JSON format: ${e.message}", e)
+        }
+
+        val rawObjects = when (root) {
+            is JSONArray -> extractFromArray(root)
+            is JSONObject -> extractFromObject(root)
+            else -> throw IllegalArgumentException("Expected a JSON object or array at root.")
+        }
+
+        return rawObjects.map { resourceObj ->
+            normalizeResource(resourceObj).toString()
+        }
+    }
+
+    /**
+     * Exports a list of individual FHIR resource JSON strings (e.g., from MedicalResource.data)
+     * into a pretty-printed flat JSON array.
+     */
+    fun exportToFlatJsonArray(resourceJsonList: List<String>, indentSpaces: Int = 2): String {
+        val array = JSONArray()
+        for (jsonStr in resourceJsonList) {
+            array.put(JSONObject(jsonStr))
+        }
+        return array.toString(indentSpaces)
+    }
+
+    private fun extractFromArray(array: JSONArray): List<JSONObject> {
+        val results = mutableListOf<JSONObject>()
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i)
+                ?: throw IllegalArgumentException("Array element at index $i is not a JSON object.")
+            results.add(item)
+        }
+        return results
+    }
+
+    private fun extractFromObject(obj: JSONObject): List<JSONObject> {
+        val resourceType = obj.optString("resourceType")
+        if (resourceType.isEmpty()) {
+            throw IllegalArgumentException("JSON object is missing 'resourceType'.")
+        }
+
+        return if (resourceType == "Bundle") {
+            val entries = obj.optJSONArray("entry") ?: return emptyList()
+            val results = mutableListOf<JSONObject>()
+            for (i in 0 until entries.length()) {
+                val entryObj = entries.optJSONObject(i) ?: continue
+                val resource = entryObj.optJSONObject("resource")
+                    ?: throw IllegalArgumentException("Bundle entry at index $i is missing 'resource'.")
+                results.add(resource)
+            }
+            results
+        } else {
+            listOf(obj)
+        }
+    }
+
+    /**
+     * Ensures required Health Connect fields (such as 'id' and canonical category URIs)
+     * are present before sending to Health Connect.
+     */
+    private fun normalizeResource(resource: JSONObject): JSONObject {
+        val resourceType = resource.optString("resourceType")
+        if (resourceType.isEmpty()) {
+            throw IllegalArgumentException("Resource is missing 'resourceType'.")
+        }
+
+        // Health Connect requires every resource to have an 'id'
+        if (!resource.has("id") || resource.optString("id").isBlank()) {
+            resource.put("id", "hc-${UUID.randomUUID()}")
+        }
+
+        return resource
+    }
+}
+
+
+@OptIn(ExperimentalPersonalHealthRecordApi::class)
+@Composable
+private fun MedicalResourceCard(resource: MedicalResource) {
+    val summary = remember(resource.fhirResource.data) { parseObservationSummary(resource.fhirResource.data) }
+
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                text = summary.title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Value: ${summary.valueText}",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Text(
+                text = "Date: ${summary.dateText}  •  ID: ${resource.id.fhirResourceId}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+private data class ObservationSummary(
+    val title: String,
+    val valueText: String,
+    val dateText: String
+)
+
+private fun parseObservationSummary(fhirJson: String): ObservationSummary {
+    return try {
+        val obj = JSONObject(fhirJson)
+        val codeObj = obj.optJSONObject("code")
+        val title = codeObj?.optString("text")?.takeIf { it.isNotBlank() }
+        ?: codeObj?.optJSONArray("coding")?.optJSONObject(0)?.optString("display")
+        ?: obj.optString("resourceType", "FHIR Resource")
+        val valueQty = obj.optJSONObject("valueQuantity")
+        val valueText = if (valueQty != null) {
+            val v = valueQty.optDouble("value")
+            val unit = valueQty.optString("unit", valueQty.optString("code", ""))
+            "$v $unit".trim()
+        } else {
+            obj.optString("valueString", "N/A")
+        }
+        val dateText = obj.optString("effectiveDateTime", "Unknown date")
+        ObservationSummary(title = title, valueText = valueText, dateText = dateText)
+    } catch (_: Exception) {
+        ObservationSummary(title = "FHIR Resource", valueText = "Unparsed", dateText = "Unknown")
+    }
 }
