@@ -81,7 +81,7 @@ import androidx.health.connect.client.request.CreateMedicalDataSourceRequest
 import androidx.health.connect.client.request.ReadMedicalResourcesInitialRequest
 import androidx.health.connect.client.request.ReadMedicalResourcesPageRequest
 import androidx.health.connect.client.request.UpsertMedicalResourceRequest
-
+import androidx.health.connect.client.request.GetMedicalDataSourcesRequest
 
 class StagedWeight(
     val original: WeightRecord,
@@ -211,8 +211,9 @@ fun MedicalRecordsScreen(
     suspend fun getOrCreateAppDataSource(): MedicalDataSource {
         dataSource?.let { return it }
 
-        val existing = client.getMedicalDataSources(emptyList())
-            .firstOrNull { it.packageName == appPackageName }
+        val existing = client.getMedicalDataSources(
+            GetMedicalDataSourcesRequest(packageNames = listOf(appPackageName))
+        ).firstOrNull { it.displayName == "HealthConnectEdit Local PHR" }
 
         if (existing != null) {
             dataSource = existing
