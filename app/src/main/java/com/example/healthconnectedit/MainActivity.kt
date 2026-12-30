@@ -83,6 +83,11 @@ import androidx.health.connect.client.request.ReadMedicalResourcesPageRequest
 import androidx.health.connect.client.request.UpsertMedicalResourceRequest
 import androidx.health.connect.client.request.GetMedicalDataSourcesRequest
 
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+
 class StagedWeight(
     val original: WeightRecord,
     initialKg: Double = original.weight.inKilograms,
@@ -99,6 +104,11 @@ class StagedWeight(
 enum class RecordCategoryTab(val title: String) {
     FITNESS("Fitness & Wellness"),
     MEDICAL("Medical Records")
+}
+
+sealed interface TopBarAction {
+    data object Refresh : TopBarAction
+    data object Seed : TopBarAction
 }
 
 class MainActivity : ComponentActivity() {
@@ -123,10 +133,7 @@ fun HealthConnectEditApp(
     appPackageName: String
 ) {
     var selectedTab by remember { mutableStateOf(RecordCategoryTab.FITNESS) }
-
-    // Triggers incremented when top bar actions are tapped, allowing the active tab to react
-    var refreshTrigger by remember { mutableIntStateOf(0) }
-    var seedTrigger by remember { mutableIntStateOf(0) }
+    val actions = remember { MutableSharedFlow<TopBarAction>(extraBufferCapacity = 1) }
 
     Scaffold(
         topBar = {
@@ -134,10 +141,10 @@ fun HealthConnectEditApp(
                 CenterAlignedTopAppBar(
                     title = { Text("HealthConnectEdit", fontWeight = FontWeight.Bold) },
                     actions = {
-                        IconButton(onClick = { refreshTrigger++ }) {
+                        IconButton(onClick = { actions.tryEmit(TopBarAction.Refresh) }) {
                             Icon(Icons.Default.Refresh, contentDescription = "Reload from HC")
                         }
-                        IconButton(onClick = { seedTrigger++ }) {
+                        IconButton(onClick = { actions.tryEmit(TopBarAction.Seed) }) {
                             Icon(Icons.Default.Add, contentDescription = "Seed Sample")
                         }
                     }
@@ -164,16 +171,14 @@ fun HealthConnectEditApp(
                     WeightRecordsScreen(
                         client = client,
                         appPackageName = appPackageName,
-                        refreshTrigger = refreshTrigger,
-                        seedTrigger = seedTrigger
+                        actions = actions.asSharedFlow()
                     )
                 }
                 RecordCategoryTab.MEDICAL -> {
                     MedicalRecordsScreen(
                         client = client,
                         appPackageName = appPackageName,
-                        refreshTrigger = refreshTrigger,
-                        seedTrigger = seedTrigger
+                        actions = actions.asSharedFlow()
                     )
                 }
             }
@@ -187,8 +192,7 @@ fun HealthConnectEditApp(
 fun MedicalRecordsScreen(
     client: HealthConnectClient,
     appPackageName: String,
-    refreshTrigger: Int,
-    seedTrigger: Int
+    actions : SharedFlow<TopBarAction>
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -350,51 +354,52 @@ fun MedicalRecordsScreen(
         }
     }
 
-    // Reload on initial launch and when top-bar Refresh is tapped
-    LaunchedEffect(refreshTrigger) {
+    // actions from bar IconButtons
+    LaunchedEffect(Unit) {
         checkPermissionsAndLoad()
-    }
-
-    // Seed a sample Laboratory Observation when top-bar '+' is tapped
-    LaunchedEffect(seedTrigger) {
-        if (seedTrigger > 0) {
-            val sampleObservation = """
-                {
-                  "resourceType": "Observation",
-                  "id": "obs-${UUID.randomUUID()}",
-                  "status": "final",
-                  "category": [
-                    {
-                      "coding": [
+        actions.collect { action ->
+            when (action) {
+                TopBarAction.Refresh -> checkPermissionsAndLoad()
+                TopBarAction.Seed -> {
+                    val sampleObservation = """
                         {
-                          "system": "http://terminology.hl7.org/CodeSystem/observation-category",
-                          "code": "laboratory",
-                          "display": "Laboratory"
+                          "resourceType": "Observation",
+                          "id": "obs-${UUID.randomUUID()}",
+                          "status": "final",
+                          "category": [
+                            {
+                              "coding": [
+                                {
+                                  "system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                                  "code": "laboratory",
+                                  "display": "Laboratory"
+                                }
+                              ]
+                            }
+                          ],
+                          "code": {
+                            "coding": [
+                              {
+                                "system": "http://loinc.org",
+                                "code": "2039-6",
+                                "display": "CEA"
+                              }
+                            ],
+                            "text": "CEA"
+                          },
+                          "subject": { "reference": "Patient/patient-self" },
+                          "effectiveDateTime": "${LocalDate.now()}",
+                          "valueQuantity": {
+                            "value": 1.3,
+                            "unit": "ug/l",
+                            "system": "http://unitsofmeasure.org",
+                            "code": "ug/L"
+                          }
                         }
-                      ]
-                    }
-                  ],
-                  "code": {
-                    "coding": [
-                      {
-                        "system": "http://loinc.org",
-                        "code": "2039-6",
-                        "display": "CEA"
-                      }
-                    ],
-                    "text": "CEA"
-                  },
-                  "subject": { "reference": "Patient/patient-self" },
-                  "effectiveDateTime": "${LocalDate.now()}",
-                  "valueQuantity": {
-                    "value": 1.3,
-                    "unit": "ug/l",
-                    "system": "http://unitsofmeasure.org",
-                    "code": "ug/L"
-                  }
+                    """.trimIndent()
+                    importFhirJson(sampleObservation)
                 }
-            """.trimIndent()
-            importFhirJson(sampleObservation)
+            }
         }
     }
 
@@ -463,8 +468,9 @@ fun MedicalRecordsScreen(
 fun WeightRecordsScreen(
     client: HealthConnectClient,
     appPackageName: String,
-    refreshTrigger: Int,
-    seedTrigger: Int
+    actions : SharedFlow<TopBarAction>
+//    , refreshTrigger: Int,
+//    seedTrigger: Int
 ) {
     val scope = rememberCoroutineScope()
 
@@ -529,25 +535,27 @@ fun WeightRecordsScreen(
         }
     }
 
-    LaunchedEffect(refreshTrigger) {
+    // actions from bar IconButtons
+    LaunchedEffect(Unit) {
         checkPermissionsAndLoad()
-    }
-
-    // Runs whenever the top bar '+' button is clicked (ignoring initial 0 value)
-    LaunchedEffect(seedTrigger) {
-        if (seedTrigger > 0) {
-            try {
-                val now = Instant.now()
-                val sample = WeightRecord(
-                    time = now,
-                    zoneOffset = ZoneId.systemDefault().rules.getOffset(now),
-                    weight = Mass.kilograms(75.0),
-                    metadata = Metadata.manualEntry()
-                )
-                client.insertRecords(listOf(sample))
-                loadRecords()
-            } catch (e: Exception) {
-                statusText = "Insert error: ${e.message}"
+        actions.collect { action ->
+            when (action) {
+                TopBarAction.Refresh -> checkPermissionsAndLoad()
+                TopBarAction.Seed -> {
+                    try {
+                        val now = Instant.now()
+                        val sample = WeightRecord(
+                            time = now,
+                            zoneOffset = ZoneId.systemDefault().rules.getOffset(now),
+                            weight = Mass.kilograms(75.0),
+                            metadata = Metadata.manualEntry()
+                        )
+                        client.insertRecords(listOf(sample))
+                        loadRecords()
+                    } catch (e: Exception) {
+                        statusText = "Insert error: ${e.message}"
+                    }
+                }
             }
         }
     }
