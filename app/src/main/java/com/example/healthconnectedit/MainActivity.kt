@@ -102,6 +102,19 @@ class StagedWeight(
     get() = !isDeleted && (currentKg != original.weight.inKilograms || currentTime != original.time)
 }
 
+class StagedObservation(
+    val original: WeightRecord,
+    initialKg: Double = original.weight.inKilograms,
+    initialTime: Instant = original.time
+) {
+    var currentKg by mutableDoubleStateOf(initialKg)
+    var currentTime by mutableStateOf(initialTime)
+    var isDeleted by mutableStateOf(false)
+
+    val isModified: Boolean
+    get() = !isDeleted && (currentKg != original.weight.inKilograms || currentTime != original.time)
+}
+
 enum class RecordCategoryTab(val title: String) {
     FITNESS("Fitness & Wellness"),
     MEDICAL("Medical Records")
@@ -461,7 +474,7 @@ fun MedicalRecordsScreen(
                     items = medicalResources,
                     key = { "${it.id.fhirResourceType}-${it.id.fhirResourceId}" }
                 ) { resource ->
-                    MedicalResourceCard(resource = resource)
+                    MedicalResourceCard(item = resource)
                 }
             }
         }
@@ -475,8 +488,6 @@ fun WeightRecordsScreen(
     client: HealthConnectClient,
     appPackageName: String,
     actions : SharedFlow<TopBarAction>
-//    , refreshTrigger: Int,
-//    seedTrigger: Int
 ) {
     val scope = rememberCoroutineScope()
 
@@ -939,8 +950,10 @@ object FhirJsonHelper {
 
 @OptIn(ExperimentalPersonalHealthRecordApi::class)
 @Composable
-private fun MedicalResourceCard(resource: MedicalResource) {
-    val summary = remember(resource.fhirResource.data) { parseObservationSummary(resource.fhirResource.data) }
+private fun MedicalResourceCard(
+    item: MedicalResource
+) {
+    val summary = remember(item.fhirResource.data) { parseObservationSummary(item.fhirResource.data) }
 
     Card(
         colors = CardDefaults.cardColors(
@@ -960,10 +973,35 @@ private fun MedicalResourceCard(resource: MedicalResource) {
                 style = MaterialTheme.typography.bodyMedium
             )
             Text(
-                text = "Date: ${summary.dateText}  •  ID: ${resource.id.fhirResourceId}",
+                text = "Date: ${summary.dateText}  •  ID: ${item.id.fhirResourceId}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                IconButton(
+                    onClick = {/*TODO*/},
+                    enabled = false
+                ) {
+                    Icon(painter = painterResource(id = R.drawable.edit), contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
+                IconButton(
+                    // using `item.isDeleted` as a button's state variable that controls
+                    // the button's text (when deleted, the button takes on "undo" function
+                    // so the next click would "undelete" the item and make the button take
+                    // on "delete" action again)
+                    onClick = { /*TODO*/ },
+                    enabled = false
+                ) {
+                    Icon(
+                        painter = if (false/*TODO*/) painterResource(id = R.drawable.undo) else painterResource(id = R.drawable.delete),
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
+            }
         }
     }
 }
