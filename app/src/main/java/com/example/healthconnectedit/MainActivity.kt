@@ -75,6 +75,7 @@ import androidx.core.net.toUri
 //TODO:remove import androidx.health.connect.client.ExperimentalPersonalHealthRecordApi
 import androidx.health.connect.client.feature.ExperimentalPersonalHealthRecordApi
 import androidx.health.connect.client.records.FhirVersion
+import androidx.health.connect.client.records.FhirResource
 import androidx.health.connect.client.records.MedicalDataSource
 import androidx.health.connect.client.records.MedicalResource
 import androidx.health.connect.client.records.MedicalResource.Companion.MEDICAL_RESOURCE_TYPE_LABORATORY_RESULTS
@@ -102,6 +103,7 @@ class StagedWeight(
     get() = !isDeleted && (currentKg != original.weight.inKilograms || currentTime != original.time)
 }
 
+@OptIn(ExperimentalPersonalHealthRecordApi::class)
 class StagedMedicalResource(
     val original: MedicalResource
 ) {
@@ -109,6 +111,9 @@ class StagedMedicalResource(
 
     val isModified: Boolean
     get() = false
+
+    val time: String?
+    get() = extractTimestamp(original)
 }
 
 enum class RecordCategoryTab(val title: String) {
@@ -275,7 +280,7 @@ fun MedicalRecordsScreen(
                 allRecords.addAll(response.medicalResources)
             }
 
-            val sorted = allRecords.sortedByDescending { it.time }
+            val sorted = allRecords.sortedByDescending { extractTimestamp(it) }
             medicalResources.clear()
             medicalResources.addAll(sorted.map {StagedMedicalResource(it)} )
             statusText = "Loaded ${medicalResources.size} lab record(s) from '${ds.displayName}'."
@@ -420,7 +425,7 @@ fun MedicalRecordsScreen(
         }
     }
 
-    val pendingCount = 0 /*TODO: stagedRecords.count { it.isModified || it.isDeleted }*/
+    val pendingCount = medicalResources.count { it.isModified || it.isDeleted }
 
     Scaffold(
         floatingActionButton = {
@@ -482,12 +487,12 @@ fun MedicalRecordsScreen(
                     contentPadding = PaddingValues(bottom = 24.dp)
                 ) {
                     items(
-                        items = medicalResources.map { it.original },
+                        items = medicalResources.map { it },
                         key = { "${it.original.id.fhirResourceType}-${it.original.id.fhirResourceId}" }
                     ) { resource ->
                         MedicalResourceCard(
                             item = resource,
-                            isOwnedByApp = false /*TODO: item.original.metadata.dataOrigin.packageName == appPackageName,*/
+                            isOwnedByApp = true /*TODO: item.original.metadata.dataOrigin.packageName == appPackageName,*/
                         )
                     }
                 }
@@ -1043,7 +1048,7 @@ private fun MedicalResourceCard(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 IconButton(
                     onClick = {/*TODO*/},
-                    enabled = false
+                    enabled = false //TODO: isOwnedByApp
                 ) {
                     Icon(painter = painterResource(id = R.drawable.edit), contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
@@ -1054,7 +1059,7 @@ private fun MedicalResourceCard(
                     // so the next click would "undelete" the item and make the button take
                     // on "delete" action again)
                     onClick = { item.isDeleted = !item.isDeleted },
-                    enabled = false
+                    enabled = isOwnedByApp
                 ) {
                     Icon(
                         painter = if (item.isDeleted) painterResource(id = R.drawable.undo) else painterResource(id = R.drawable.delete),
@@ -1095,3 +1100,54 @@ private fun parseObservationSummary(fhirJson: String): ObservationSummary {
         ObservationSummary(title = "FHIR Resource", valueText = "Unparsed", dateText = "Unknown")
     }
 }
+
+
+@OptIn(ExperimentalPersonalHealthRecordApi::class)
+fun extractTimestamp(
+    medicalResource: MedicalResource
+): String? {
+    val fhirResource: FhirResource = medicalResource.fhirResource
+    val json = JSONObject(fhirResource.data)
+
+    return when (fhirResource.type) {
+        FhirResource.FHIR_RESOURCE_TYPE_OBSERVATION -> {
+            // Observations can use effectiveDateTime, effectivePeriod, or issued
+            json.optString("effectiveDateTime").takeIf { it.isNotEmpty() }
+                ?: json.optJSONObject("effectivePeriod")?.optString("start")
+                ?: json.optString("issued").takeIf { it.isNotEmpty() }
+        }
+        FhirResource.FHIR_RESOURCE_TYPE_IMMUNIZATION -> {
+            json.optString("occurrenceDateTime").takeIf { it.isNotEmpty() }
+                ?: json.optString("recorded").takeIf { it.isNotEmpty() }
+        }
+        FhirResource.FHIR_RESOURCE_TYPE_CONDITION -> {
+            json.optString("onsetDateTime").takeIf { it.isNotEmpty() }
+                ?: json.optJSONObject("onsetPeriod")?.optString("start")
+                ?: json.optString("recordedDate").takeIf { it.isNotEmpty() }
+        }
+        FhirResource.FHIR_RESOURCE_TYPE_ALLERGY_INTOLERANCE -> {
+            json.optString("onsetDateTime").takeIf { it.isNotEmpty() }
+                ?: json.optString("recordedDate").takeIf { it.isNotEmpty() }
+        }
+        FhirResource.FHIR_RESOURCE_TYPE_ENCOUNTER -> {
+            json.optJSONObject("period")?.optString("start")
+        }
+        FhirResource.FHIR_RESOURCE_TYPE_PROCEDURE -> {
+            json.optString("performedDateTime").takeIf { it.isNotEmpty() }
+                ?: json.optJSONObject("performedPeriod")?.optString("start")
+        }
+        FhirResource.FHIR_RESOURCE_TYPE_MEDICATION_STATEMENT -> {
+            json.optString("effectiveDateTime").takeIf { it.isNotEmpty() }
+                ?: json.optJSONObject("effectivePeriod")?.optString("start")
+                ?: json.optString("dateAsserted").takeIf { it.isNotEmpty() }
+        }
+        FhirResource.FHIR_RESOURCE_TYPE_MEDICATION_REQUEST -> {
+            json.optString("authoredOn").takeIf { it.isNotEmpty() }
+        }
+        else -> {
+            // Fallback to FHIR metadata lastUpdated if available
+            json.optJSONObject("meta")?.optString("lastUpdated")
+        }
+    }
+}
+
