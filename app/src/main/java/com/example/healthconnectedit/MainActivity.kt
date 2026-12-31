@@ -102,17 +102,13 @@ class StagedWeight(
     get() = !isDeleted && (currentKg != original.weight.inKilograms || currentTime != original.time)
 }
 
-class StagedObservation(
-    val original: WeightRecord,
-    initialKg: Double = original.weight.inKilograms,
-    initialTime: Instant = original.time
+class StagedMedicalResource(
+    val original: MedicalResource
 ) {
-    var currentKg by mutableDoubleStateOf(initialKg)
-    var currentTime by mutableStateOf(initialTime)
     var isDeleted by mutableStateOf(false)
 
     val isModified: Boolean
-    get() = !isDeleted && (currentKg != original.weight.inKilograms || currentTime != original.time)
+    get() = false
 }
 
 enum class RecordCategoryTab(val title: String) {
@@ -217,7 +213,7 @@ fun MedicalRecordsScreen(
 
     var statusText by remember { mutableStateOf("Initializing Medical Records...") }
     var dataSource by remember { mutableStateOf<MedicalDataSource?>(null) }
-    val medicalResources = remember { mutableStateListOf<MedicalResource>() }
+    val medicalResources = remember { mutableStateListOf<StagedMedicalResource>() }
     var showConfirmSyncDialog by remember { mutableStateOf(false) }
 
     // Permissions required to write FHIR resources and read Laboratory Results
@@ -260,7 +256,7 @@ fun MedicalRecordsScreen(
     suspend fun loadMedicalRecords() {
         try {
             val ds = getOrCreateAppDataSource()
-            val loaded = mutableListOf<MedicalResource>()
+            val allRecords = mutableListOf<MedicalResource>()
 
             var response = client.readMedicalResources(
                 ReadMedicalResourcesInitialRequest(
@@ -268,7 +264,7 @@ fun MedicalRecordsScreen(
                     medicalDataSourceIds = setOf(ds.id)
                 )
             )
-            loaded.addAll(response.medicalResources)
+            allRecords.addAll(response.medicalResources)
 
             while (response.nextPageToken != null) {
                 response = client.readMedicalResources(
@@ -276,11 +272,12 @@ fun MedicalRecordsScreen(
                         pageToken = response.nextPageToken!!
                     )
                 )
-                loaded.addAll(response.medicalResources)
+                allRecords.addAll(response.medicalResources)
             }
 
+            val sorted = allRecords.sortedByDescending { it.time }
             medicalResources.clear()
-            medicalResources.addAll(loaded)
+            medicalResources.addAll(sorted.map {StagedMedicalResource(it)} )
             statusText = "Loaded ${medicalResources.size} lab record(s) from '${ds.displayName}'."
         } catch (e: Exception) {
             statusText = "Failed to load medical records: ${e.message}"
@@ -360,7 +357,7 @@ fun MedicalRecordsScreen(
             scope.launch {
                 try {
                     val flatJson = FhirJsonHelper.exportToFlatJsonArray(
-                        medicalResources.map { it.fhirResource.data }
+                        medicalResources.map { it.original.fhirResource.data }
                     )
                     context.contentResolver.openOutputStream(uri)
                         ?.bufferedWriter()
@@ -485,8 +482,8 @@ fun MedicalRecordsScreen(
                     contentPadding = PaddingValues(bottom = 24.dp)
                 ) {
                     items(
-                        items = medicalResources,
-                        key = { "${it.id.fhirResourceType}-${it.id.fhirResourceId}" }
+                        items = medicalResources.map { it.original },
+                        key = { "${it.original.id.fhirResourceType}-${it.original.id.fhirResourceId}" }
                     ) { resource ->
                         MedicalResourceCard(
                             item = resource,
@@ -499,8 +496,8 @@ fun MedicalRecordsScreen(
     }
 
     if (showConfirmSyncDialog) {
-        val toUpdate = 0 //TODO: stagedRecords.filter { it.isModified }
-        val toDelete = 0 //TODO: stagedRecords.filter { it.isDeleted }
+        val toUpdate = medicalResources.filter { it.isModified }
+        val toDelete = medicalResources.filter { it.isDeleted }
 
         AlertDialog(
             onDismissRequest = { showConfirmSyncDialog = false },
@@ -519,11 +516,9 @@ fun MedicalRecordsScreen(
                                 /*TODO*/
                             }
                             if (toDelete.isNotEmpty()) {
-                                val ids = toDelete.map { it.original.metadata.id }
-                                client.deleteRecords(
-                                    recordType = WeightRecord::class,
-                                    recordIdsList = ids,
-                                    clientRecordIdsList = emptyList()
+                                val ids = toDelete.map { it.original.id }
+                                client.deleteMedicalResources(
+                                    ids = ids
                                 )
                             }
                             statusText = "Sync complete: ${toUpdate.size} updated, ${toDelete.size} deleted."
@@ -531,7 +526,7 @@ fun MedicalRecordsScreen(
                         } catch (e: SecurityException) {
                             statusText = "SecurityException: Health Connect blocks editing/deleting records created by other apps."
                         } catch (e: Exception) {
-                            statusText = "Sync failed: ${e.message}"
+                            statusText = "Update failed: ${e.message}"
                         }
                     }
                 }) {
@@ -1017,10 +1012,10 @@ object FhirJsonHelper {
 @OptIn(ExperimentalPersonalHealthRecordApi::class)
 @Composable
 private fun MedicalResourceCard(
-    item: MedicalResource,
+    item: StagedMedicalResource,
     isOwnedByApp: Boolean
 ) {
-    val summary = remember(item.fhirResource.data) { parseObservationSummary(item.fhirResource.data) }
+    val summary = remember(item.original.fhirResource.data) { parseObservationSummary(item.original.fhirResource.data) }
 
     Card(
         colors = CardDefaults.cardColors(
@@ -1040,7 +1035,7 @@ private fun MedicalResourceCard(
                 style = MaterialTheme.typography.bodyMedium
             )
             Text(
-                text = "Date: ${summary.dateText}  •  ID: ${item.id.fhirResourceId}",
+                text = "Date: ${summary.dateText}  •  ID: ${item.original.id.fhirResourceId}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1058,11 +1053,11 @@ private fun MedicalResourceCard(
                     // the button's text (when deleted, the button takes on "undo" function
                     // so the next click would "undelete" the item and make the button take
                     // on "delete" action again)
-                    onClick = { /*TODO*/ },
+                    onClick = { item.isDeleted = !item.isDeleted },
                     enabled = false
                 ) {
                     Icon(
-                        painter = if (false/*TODO*/) painterResource(id = R.drawable.undo) else painterResource(id = R.drawable.delete),
+                        painter = if (item.isDeleted) painterResource(id = R.drawable.undo) else painterResource(id = R.drawable.delete),
                         contentDescription = null,
                         modifier = Modifier.size(16.dp)
                     )
