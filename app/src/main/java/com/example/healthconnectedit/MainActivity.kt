@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Done
+import androidx.compose.ui.res.painterResource
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -109,6 +110,7 @@ enum class RecordCategoryTab(val title: String) {
 sealed interface TopBarAction {
     data object Refresh : TopBarAction
     data object Seed : TopBarAction
+    data object Export : TopBarAction
 }
 
 class MainActivity : ComponentActivity() {
@@ -146,6 +148,9 @@ fun HealthConnectEditApp(
                         }
                         IconButton(onClick = { actions.tryEmit(TopBarAction.Seed) }) {
                             Icon(Icons.Default.Add, contentDescription = "Seed Sample")
+                        }
+                        IconButton(onClick = { actions.tryEmit(TopBarAction.Export) }) {
+                            Icon(painter = painterResource(id = R.drawable.download), contentDescription = "Export")
                         }
                     }
                 )
@@ -359,6 +364,7 @@ fun MedicalRecordsScreen(
         checkPermissionsAndLoad()
         actions.collect { action ->
             when (action) {
+                TopBarAction.Export -> { /*TODO*/ }
                 TopBarAction.Refresh -> checkPermissionsAndLoad()
                 TopBarAction.Seed -> {
                     val sampleObservation = """
@@ -540,6 +546,7 @@ fun WeightRecordsScreen(
         checkPermissionsAndLoad()
         actions.collect { action ->
             when (action) {
+                TopBarAction.Export -> { /*TODO*/ }
                 TopBarAction.Refresh -> checkPermissionsAndLoad()
                 TopBarAction.Seed -> {
                     try {
