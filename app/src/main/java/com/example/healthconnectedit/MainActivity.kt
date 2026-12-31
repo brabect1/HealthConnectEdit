@@ -492,7 +492,7 @@ fun MedicalRecordsScreen(
                     ) { resource ->
                         MedicalResourceCard(
                             item = resource,
-                            isOwnedByApp = true /*TODO: item.original.metadata.dataOrigin.packageName == appPackageName,*/
+                            isOwnedByApp = resource.original.dataSourceId == dataSource?.id,
                         )
                     }
                 }
@@ -1041,6 +1041,11 @@ private fun MedicalResourceCard(
             )
             Text(
                 text = "Date: ${summary.dateText}  •  ID: ${item.original.id.fhirResourceId}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "DataSourceId: ${item.original.dataSourceId}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
