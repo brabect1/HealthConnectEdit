@@ -218,6 +218,7 @@ fun MedicalRecordsScreen(
     var statusText by remember { mutableStateOf("Initializing Medical Records...") }
     var dataSource by remember { mutableStateOf<MedicalDataSource?>(null) }
     val medicalResources = remember { mutableStateListOf<MedicalResource>() }
+    var showConfirmSyncDialog by remember { mutableStateOf(false) }
 
     // Permissions required to write FHIR resources and read Laboratory Results
     val medicalPermissions = remember {
@@ -422,62 +423,127 @@ fun MedicalRecordsScreen(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp)
-    ) {
-        Text(
-            text = statusText,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(vertical = 12.dp)
-        )
+    val pendingCount = 0 /*TODO: stagedRecords.count { it.isModified || it.isDeleted }*/
 
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Button(
-                onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) },
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Import JSON")
-            }
-            OutlinedButton(
-                onClick = {
-                    val fileName = "hc_medical_export_${LocalDate.now()}.json"
-                    exportLauncher.launch(fileName)
-                },
-                enabled = medicalResources.isNotEmpty(),
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Export JSON")
+    Scaffold(
+        floatingActionButton = {
+            if (pendingCount > 0) {
+                ExtendedFloatingActionButton(
+                    onClick = { showConfirmSyncDialog = true },
+                    icon = { Icon(painter = painterResource(id = R.drawable.check), contentDescription = null) },
+                    text = { Text("Update Health Connect ($pendingCount)") }
+                )
             }
         }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp)
+        ) {
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(vertical = 12.dp)
+            )
 
-        Spacer(modifier = Modifier.height(12.dp))
-
-        if (medicalResources.isEmpty()) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Text("No medical records found. Tap 'Import JSON' or '+' to seed a sample.")
+                Button(
+                    onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Import JSON")
+                }
+                OutlinedButton(
+                    onClick = {
+                        val fileName = "hc_medical_export_${LocalDate.now()}.json"
+                        exportLauncher.launch(fileName)
+                    },
+                    enabled = medicalResources.isNotEmpty(),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Export JSON")
+                }
             }
-        } else {
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                contentPadding = PaddingValues(bottom = 24.dp)
-            ) {
-                items(
-                    items = medicalResources,
-                    key = { "${it.id.fhirResourceType}-${it.id.fhirResourceId}" }
-                ) { resource ->
-                    MedicalResourceCard(item = resource)
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            if (medicalResources.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("No medical records found. Tap 'Import JSON' or '+' to seed a sample.")
+                }
+            } else {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(bottom = 24.dp)
+                ) {
+                    items(
+                        items = medicalResources,
+                        key = { "${it.id.fhirResourceType}-${it.id.fhirResourceId}" }
+                    ) { resource ->
+                        MedicalResourceCard(
+                            item = resource,
+                            isOwnedByApp = false /*TODO: item.original.metadata.dataOrigin.packageName == appPackageName,*/
+                        )
+                    }
                 }
             }
         }
+    }
+
+    if (showConfirmSyncDialog) {
+        val toUpdate = 0 //TODO: stagedRecords.filter { it.isModified }
+        val toDelete = 0 //TODO: stagedRecords.filter { it.isDeleted }
+
+        AlertDialog(
+            onDismissRequest = { showConfirmSyncDialog = false },
+            title = { Text("Confirm Health Connect Update") },
+            text = {
+                Text(
+                    "You are about to overwrite ${toUpdate.size} record(s) and permanently delete ${toDelete.size} record(s) in Health Connect.\n\nProceed?"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showConfirmSyncDialog = false
+                    scope.launch {
+                        try {
+                            if (toUpdate.isNotEmpty()) {
+                                /*TODO*/
+                            }
+                            if (toDelete.isNotEmpty()) {
+                                val ids = toDelete.map { it.original.metadata.id }
+                                client.deleteRecords(
+                                    recordType = WeightRecord::class,
+                                    recordIdsList = ids,
+                                    clientRecordIdsList = emptyList()
+                                )
+                            }
+                            statusText = "Sync complete: ${toUpdate.size} updated, ${toDelete.size} deleted."
+                            loadMedicalRecords()
+                        } catch (e: SecurityException) {
+                            statusText = "SecurityException: Health Connect blocks editing/deleting records created by other apps."
+                        } catch (e: Exception) {
+                            statusText = "Sync failed: ${e.message}"
+                        }
+                    }
+                }) {
+                    Text("Yes, update Health Connect now")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmSyncDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 
@@ -951,7 +1017,8 @@ object FhirJsonHelper {
 @OptIn(ExperimentalPersonalHealthRecordApi::class)
 @Composable
 private fun MedicalResourceCard(
-    item: MedicalResource
+    item: MedicalResource,
+    isOwnedByApp: Boolean
 ) {
     val summary = remember(item.fhirResource.data) { parseObservationSummary(item.fhirResource.data) }
 
